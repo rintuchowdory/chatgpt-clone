@@ -6,7 +6,8 @@
 <title>NexusAI — Intelligent Conversations</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Syne:wght@400;600;700;800&family=DM+Sans:wght@300;400;500&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
-<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.1.6/purify.min.js"></script>
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
 <style>
@@ -972,11 +973,76 @@ body{
 </div>
 
 <script>
-marked.setOptions({ breaks: true, gfm: true });
+// Markdown rendering is sanitized with DOMPurify: model output is untrusted
+// and must never reach innerHTML raw. If either CDN script failed to load,
+// fall back to escaped plain text instead of crashing the whole UI.
+if (window.marked) marked.setOptions({ breaks: true, gfm: true });
+
+function escapeHtml(text) {
+  return String(text)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function renderMarkdown(content) {
+  if (window.marked && window.DOMPurify) {
+    return DOMPurify.sanitize(marked.parse(content));
+  }
+  return '<p>' + escapeHtml(content).replace(/\n/g, '<br>') + '</p>';
+}
+
+function setBubbleError(bubble, message) {
+  bubble.textContent = '';
+  const span = document.createElement('span');
+  span.style.color = 'var(--red)';
+  span.textContent = '⚠️ ' + message;
+  bubble.appendChild(span);
+}
+
+async function copyText(text, btn) {
+  try {
+    await navigator.clipboard.writeText(text);
+    btn.textContent = 'Copied!';
+  } catch (e) {
+    btn.textContent = 'Copy failed';
+  }
+  setTimeout(() => btn.textContent = 'Copy', 1500);
+}
 
 // ── STATE ──────────────────────────────────────────
-const sessions = {};
+let sessions = {};
 let currentId = null;
+const SESSIONS_KEY = 'nexus-sessions-v1';
+
+function saveSessions() {
+  try {
+    localStorage.setItem(SESSIONS_KEY, JSON.stringify({ sessions, currentId }));
+  } catch (e) { /* quota exceeded / storage unavailable: chat still works in-memory */ }
+}
+
+function loadSessions() {
+  try {
+    const raw = localStorage.getItem(SESSIONS_KEY);
+    if (!raw) return false;
+    const data = JSON.parse(raw);
+    if (!data || typeof data.sessions !== 'object' || data.sessions === null) return false;
+    const clean = {};
+    for (const [id, sess] of Object.entries(data.sessions)) {
+      if (!sess || typeof sess.title !== 'string' || !Array.isArray(sess.history)) continue;
+      clean[id] = {
+        title: sess.title,
+        history: sess.history.filter(m => m &&
+          (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string'),
+      };
+    }
+    if (!Object.keys(clean).length) return false;
+    sessions = clean;
+    currentId = clean[data.currentId] ? data.currentId : Object.keys(clean).pop();
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
 let autoSpeak = false;
 let talkMode = false;
 let currentSpeech = null;
@@ -1026,11 +1092,12 @@ document.getElementById('theme-btn').onclick = () => {
 
 // ── SESSIONS ───────────────────────────────────────
 function createSession(firstMsg = 'New Conversation') {
-  const id = Date.now().toString();
+  const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
   sessions[id] = { title: firstMsg.slice(0, 40), history: [] };
   currentId = id;
   renderChatList();
   clearMessages();
+  saveSessions();
   return id;
 }
 
@@ -1039,20 +1106,25 @@ function renderChatList() {
   Object.entries(sessions).reverse().forEach(([id, s]) => {
     const d = document.createElement('div');
     d.className = 'chat-item' + (id === currentId ? ' active' : '');
-    d.innerHTML = `<svg width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M21 15a2 2 0 01-2 2H7l-4 4V5a2 2 0 012-2h14a2 2 0 012 2z"/></svg>${s.title}`;
+    d.innerHTML = '<svg width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M21 15a2 2 0 01-2 2H7l-4 4V5a2 2 0 012-2h14a2 2 0 012 2z"/></svg>';
+    const titleSpan = document.createElement('span');
+    titleSpan.textContent = s.title;
+    d.appendChild(titleSpan);
     d.onclick = () => switchSession(id);
     chatList.appendChild(d);
   });
 }
 
 function switchSession(id) {
+  if (isStreaming || !sessions[id]) return;  // don't corrupt an in-flight reply
   currentId = id;
   clearMessages();
   const s = sessions[id];
   topTitle.textContent = s.title;
-  s.history.forEach(m => renderMessage(m.role, m.content, false));
+  s.history.forEach(m => renderMessage(m.role, m.content, false, m.ts));
   if (s.history.length) emptyEl.style.display = 'none';
   renderChatList();
+  saveSessions();
 }
 
 function clearMessages() {
@@ -1069,14 +1141,14 @@ function highlightCode(container) {
 }
 
 // ── RENDER MESSAGE ─────────────────────────────────
-function renderMessage(role, content, animate = true) {
+function renderMessage(role, content, animate = true, ts = null) {
   emptyEl.style.display = 'none';
 
   const wrap = document.createElement('div');
   wrap.className = 'msg-wrap';
   if (!animate) wrap.style.animation = 'none';
 
-  const now = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const now = new Date(ts || Date.now()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   const isBot = role === 'assistant';
 
   const meta = document.createElement('div');
@@ -1094,16 +1166,12 @@ function renderMessage(role, content, animate = true) {
   bubble.className = `msg-bubble ${isBot ? 'bot' : 'user'}`;
 
   if (isBot) {
-    bubble.innerHTML = marked.parse(content);
+    bubble.innerHTML = renderMarkdown(content);
     highlightCode(bubble);
     const copyBtn = document.createElement('button');
     copyBtn.className = 'copy-btn';
     copyBtn.textContent = 'Copy';
-    copyBtn.onclick = () => {
-      navigator.clipboard.writeText(content);
-      copyBtn.textContent = 'Copied!';
-      setTimeout(() => copyBtn.textContent = 'Copy', 1500);
-    };
+    copyBtn.onclick = () => copyText(content, copyBtn);
     bubble.appendChild(copyBtn);
   } else {
     bubble.textContent = content;
@@ -1141,13 +1209,20 @@ function addTypingBubble() {
   return bubble;
 }
 
-function finalizeTypingBubble(bubble, fullText) {
-  const wrap = document.getElementById('typing-wrap');
-  if (!wrap) return;
-  wrap.removeAttribute('id');
+function cleanupTypingBubble(bubble) {
+  // Clear the typing ids/classes on every exit path (success, error, abort)
+  // so the next message doesn't create duplicate ids or finalize the wrong node.
+  const wrap = bubble.closest('.msg-wrap');
+  if (wrap) wrap.removeAttribute('id');
   bubble.removeAttribute('id');
   bubble.classList.remove('typing-bubble');
-  bubble.innerHTML = marked.parse(fullText);
+}
+
+function finalizeTypingBubble(bubble, fullText) {
+  const wrap = bubble.closest('.msg-wrap');
+  if (!wrap) return;
+  cleanupTypingBubble(bubble);
+  bubble.innerHTML = renderMarkdown(fullText);
   highlightCode(bubble);
 
   // Add TTS button
@@ -1168,11 +1243,7 @@ function finalizeTypingBubble(bubble, fullText) {
   const copyBtn = document.createElement('button');
   copyBtn.className = 'copy-btn';
   copyBtn.textContent = 'Copy';
-  copyBtn.onclick = () => {
-    navigator.clipboard.writeText(fullText);
-    copyBtn.textContent = 'Copied!';
-    setTimeout(() => copyBtn.textContent = 'Copy', 1500);
-  };
+  copyBtn.onclick = () => copyText(fullText, copyBtn);
 
   // Find the meta div and add buttons
   const meta = wrap.querySelector('.msg-meta');
@@ -1189,14 +1260,15 @@ function finalizeTypingBubble(bubble, fullText) {
 function regenerateResponse() {
   if (!currentId || isStreaming) return;
   const s = sessions[currentId];
-  // Remove last assistant message
+  // Remove the last assistant reply (history + DOM) so it can be regenerated.
+  // If the last turn is the user's (e.g. the previous attempt errored), keep
+  // both and simply retry sending that history.
   if (s.history.length > 0 && s.history[s.history.length - 1].role === 'assistant') {
     s.history.pop();
+    const wraps = messagesEl.querySelectorAll('.msg-wrap');
+    if (wraps.length >= 1) wraps[wraps.length - 1].remove();
+    saveSessions();
   }
-  // Remove last two DOM messages (user + assistant)
-  const wraps = messagesEl.querySelectorAll('.msg-wrap');
-  if (wraps.length >= 1) wraps[wraps.length - 1].remove();
-  // Re-send
   send(null, true);
 }
 
@@ -1205,11 +1277,16 @@ async function send(text = null, isRegen = false) {
   if (isStreaming) return;
 
   const s = sessions[currentId];
+  if (!s) return;
   let userText = text !== null ? text : inputEl.value.trim();
   if (!userText && !isRegen) return;
+  if (!isRegen && userText.length > 12000) {
+    alert('Message too long (max 12000 characters).');
+    return;
+  }
 
   if (!isRegen && userText) {
-    s.history.push({ role: 'user', content: userText });
+    s.history.push({ role: 'user', content: userText, ts: Date.now() });
     renderMessage('user', userText);
     // Update title from first message
     if (s.history.length === 1) {
@@ -1217,6 +1294,7 @@ async function send(text = null, isRegen = false) {
       topTitle.textContent = s.title;
       renderChatList();
     }
+    saveSessions();
     inputEl.value = '';
     autoResize();
   }
@@ -1234,12 +1312,17 @@ async function send(text = null, isRegen = false) {
     const resp = await fetch('/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ messages: s.history, model }),
+      body: JSON.stringify({ messages: s.history.slice(-12).map(m => ({ role: m.role, content: m.content })), model }),
       signal: streamingController.signal,
     });
 
     if (!resp.ok) {
-      throw new Error(`Server returned ${resp.status}`);
+      let message = `Server returned ${resp.status}`;
+      try {
+        const errJson = await resp.json();
+        if (errJson && errJson.message) message = errJson.message;
+      } catch (e) { /* non-JSON error body: keep the status message */ }
+      throw new Error(message);
     }
 
     const reader = resp.body.getReader();
@@ -1264,8 +1347,8 @@ async function send(text = null, isRegen = false) {
         try {
           const json = JSON.parse(data);
           if (json.error) {
-            bubble.innerHTML = `<span style="color:var(--red)">⚠️ Error: ${json.message || 'Unknown error'}</span>`;
-            bubble.classList.remove('typing-bubble');
+            setBubbleError(bubble, 'Error: ' + (json.message || 'Unknown error'));
+            cleanupTypingBubble(bubble);
             isStreaming = false;
             showStopButton(false);
             return;
@@ -1273,7 +1356,7 @@ async function send(text = null, isRegen = false) {
           const content = json.choices?.[0]?.delta?.content;
           if (content) {
             fullReply += content;
-            bubble.innerHTML = marked.parse(fullReply) + '<span class="cursor">▌</span>';
+            bubble.innerHTML = renderMarkdown(fullReply) + '<span class="cursor">▌</span>';
             highlightCode(bubble);
             messagesEl.scrollTop = messagesEl.scrollHeight;
           }
@@ -1281,12 +1364,19 @@ async function send(text = null, isRegen = false) {
       }
     }
 
-    // Finalize
-    finalizeTypingBubble(bubble, fullReply);
-    s.history.push({ role: 'assistant', content: fullReply });
+    // Finalize. An empty reply (e.g. misconfigured server) is an error,
+    // not a message: show it and keep it out of the history.
+    if (!fullReply.trim()) {
+      setBubbleError(bubble, 'Error: empty response from the server.');
+      cleanupTypingBubble(bubble);
+    } else {
+      finalizeTypingBubble(bubble, fullReply);
+      s.history.push({ role: 'assistant', content: fullReply, ts: Date.now() });
+      saveSessions();
+    }
 
     // If in talk mode, auto-speak
-    if (talkMode) {
+    if (talkMode && fullReply.trim()) {
       orb.className = 'orb speaking';
       talkStatus.textContent = 'Speaking…';
       speakTTS(fullReply, () => {
@@ -1297,16 +1387,21 @@ async function send(text = null, isRegen = false) {
   } catch (e) {
     if (e.name === 'AbortError') {
       // User stopped generation
-      if (fullReply) {
+      if (fullReply.trim()) {
         finalizeTypingBubble(bubble, fullReply);
-        s.history.push({ role: 'assistant', content: fullReply });
+        s.history.push({ role: 'assistant', content: fullReply, ts: Date.now() });
+        saveSessions();
       } else {
-        bubble.innerHTML = '<span style="color:var(--muted)">Generation stopped.</span>';
-        bubble.classList.remove('typing-bubble');
+        bubble.textContent = '';
+        const span = document.createElement('span');
+        span.style.color = 'var(--muted)';
+        span.textContent = 'Generation stopped.';
+        bubble.appendChild(span);
+        cleanupTypingBubble(bubble);
       }
     } else {
-      bubble.innerHTML = `<span style="color:var(--red)">Error: ${e.message}</span>`;
-      bubble.classList.remove('typing-bubble');
+      setBubbleError(bubble, 'Error: ' + e.message);
+      cleanupTypingBubble(bubble);
     }
   }
 
@@ -1353,6 +1448,7 @@ function speakTTS(text, onEnd) {
   utt.pitch = 1;
   utt.lang = 'en-US';
   utt.onend = () => { currentSpeech = null; if (onEnd) onEnd(); };
+  utt.onerror = utt.onend;
   currentSpeech = utt;
   speechSynthesis.speak(utt);
 }
@@ -1373,6 +1469,12 @@ function speakText(btn, text) {
 }
 
 // ── VOICE INPUT ────────────────────────────────────
+// One shared recognition object for mic + talk mode, so guard its state:
+// start() throws InvalidStateError when already running, and talk mode must
+// not auto-restart after an error (e.g. mic permission denied) or it loops.
+let recognitionRunning = false;
+let recognitionError = null;
+
 function initRecognition() {
   const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SpeechRec) return null;
@@ -1383,45 +1485,92 @@ function initRecognition() {
   return r;
 }
 
+function safeStartRecognition() {
+  if (!recognition || recognitionRunning) return false;
+  recognitionError = null;
+  try {
+    recognition.start();
+    recognitionRunning = true;
+    return true;
+  } catch (e) {
+    recognitionRunning = false;
+    return false;
+  }
+}
+
+function safeStopRecognition() {
+  if (!recognition || !recognitionRunning) return;
+  try { recognition.stop(); } catch (e) { /* already stopped */ }
+}
+
+const MIC_IDLE_HTML = '<svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M12 1a3 3 0 013 3v8a3 3 0 01-6 0V4a3 3 0 013-3z"/><path d="M19 10v2a7 7 0 01-14 0v-2"/></svg> Voice';
+const MIC_STOP_HTML = '<svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg> Stop';
+
 document.getElementById('mic-btn').onclick = () => {
   const btn = document.getElementById('mic-btn');
   if (!recognition) recognition = initRecognition();
   if (!recognition) { alert('Speech recognition not supported in this browser.'); return; }
 
-  if (btn.classList.contains('recording')) {
-    recognition.stop();
-    btn.classList.remove('recording');
-    btn.innerHTML = `<svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M12 1a3 3 0 013 3v8a3 3 0 01-6 0V4a3 3 0 013-3z"/><path d="M19 10v2a7 7 0 01-14 0v-2"/></svg> Voice`;
-    return;
+  if (recognitionRunning) {
+    safeStopRecognition();
+    return;  // onend resets the button
   }
 
-  btn.classList.add('recording');
-  btn.innerHTML = `<svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg> Stop`;
-  recognition.start();
   recognition.onresult = e => {
     const t = Array.from(e.results).map(r => r[0].transcript).join('');
     inputEl.value = t;
     autoResize();
   };
+  recognition.onerror = e => { recognitionError = e.error || 'unknown'; };
   recognition.onend = () => {
+    recognitionRunning = false;
     btn.classList.remove('recording');
-    btn.innerHTML = `<svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M12 1a3 3 0 013 3v8a3 3 0 01-6 0V4a3 3 0 013-3z"/><path d="M19 10v2a7 7 0 01-14 0v-2"/></svg> Voice`;
+    btn.innerHTML = MIC_IDLE_HTML;
+    if (recognitionError && recognitionError !== 'aborted') {
+      alert('Speech recognition error: ' + recognitionError);
+    }
   };
+  if (safeStartRecognition()) {
+    btn.classList.add('recording');
+    btn.innerHTML = MIC_STOP_HTML;
+  }
 };
 
 // ── TALKING MODE ───────────────────────────────────
+function stopTalkMode(statusMessage) {
+  talkMode = false;
+  talkInd.classList.remove('on');
+  document.getElementById('talk-btn').classList.remove('active');
+  orb.className = 'orb';
+  if (statusMessage) talkStatus.textContent = statusMessage;
+  safeStopRecognition();
+}
+
 function startListening() {
   if (!recognition) recognition = initRecognition();
-  if (!recognition) return;
+  if (!recognition) {
+    talkStatus.textContent = 'Speech recognition not supported in this browser.';
+    return;
+  }
+  if (recognitionRunning || isStreaming) return;
   orb.className = 'orb listening';
   talkStatus.textContent = 'Listening…';
   talkTrans.textContent = '';
-  recognition.start();
   recognition.onresult = e => {
     const t = Array.from(e.results).map(r => r[0].transcript).join('');
     talkTrans.textContent = t;
   };
+  recognition.onerror = e => { recognitionError = e.error || 'unknown'; };
   recognition.onend = () => {
+    recognitionRunning = false;
+    if (recognitionError) {
+      // Permission denied / no mic / network: stop instead of restarting
+      // in a loop. The overlay stays open so the user sees why.
+      if (recognitionError !== 'aborted') {
+        stopTalkMode('Microphone error: ' + recognitionError + '. Tap the orb to retry.');
+      }
+      return;
+    }
     const txt = talkTrans.textContent.trim();
     if (txt && talkMode) {
       orb.className = 'orb';
@@ -1431,6 +1580,9 @@ function startListening() {
       startListening();
     }
   };
+  if (!safeStartRecognition()) {
+    stopTalkMode('Could not start the microphone. Tap the orb to retry.');
+  }
 }
 
 document.getElementById('talk-btn').onclick = () => {
@@ -1438,24 +1590,26 @@ document.getElementById('talk-btn').onclick = () => {
   talkOverlay.classList.add('on');
   talkInd.classList.add('on');
   document.getElementById('talk-btn').classList.add('active');
-  if (!recognition) recognition = initRecognition();
   startListening();
 };
 
 orb.onclick = () => {
   if (orb.className.includes('listening')) {
-    recognition.stop();
+    safeStopRecognition();
   } else if (!orb.className.includes('speaking')) {
+    if (!talkMode) {
+      // Re-enable after an error stop.
+      talkMode = true;
+      talkInd.classList.add('on');
+      document.getElementById('talk-btn').classList.add('active');
+    }
     startListening();
   }
 };
 
 document.getElementById('talk-close').onclick = () => {
-  talkMode = false;
+  stopTalkMode();
   talkOverlay.classList.remove('on');
-  talkInd.classList.remove('on');
-  document.getElementById('talk-btn').classList.remove('active');
-  if (recognition) try { recognition.stop(); } catch(e){}
   if (currentSpeech) { speechSynthesis.cancel(); currentSpeech = null; }
 };
 
@@ -1532,15 +1686,20 @@ document.querySelectorAll('.suggestion').forEach(s => {
 
 // ── NEW CHAT ───────────────────────────────────────
 document.getElementById('new-chat-btn').onclick = () => {
+  if (isStreaming) return;  // stop generation first
   createSession();
   topTitle.textContent = 'New Conversation';
   inputEl.focus();
 };
 
 document.getElementById('clear-btn').onclick = () => {
-  if (!currentId) return;
+  if (!currentId || isStreaming) return;
   sessions[currentId].history = [];
+  sessions[currentId].title = 'New Conversation';
+  topTitle.textContent = 'New Conversation';
   clearMessages();
+  renderChatList();
+  saveSessions();
 };
 
 // ── SIDEBAR TOGGLE (mobile) ────────────────────────
@@ -1561,7 +1720,7 @@ inputEl.addEventListener('input', () => {
 });
 
 inputEl.addEventListener('keydown', e => {
-  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
 });
 
 sendBtn.addEventListener('click', () => send());
@@ -1573,9 +1732,44 @@ document.addEventListener('keydown', e => {
   }
 });
 
+// ── MODELS ─────────────────────────────────────────
+// The <option> list in the HTML is the fallback; prefer the server's list
+// from /api/models so the two can't drift apart.
+async function loadModels() {
+  try {
+    const resp = await fetch('/api/models');
+    if (!resp.ok) return;
+    const data = await resp.json();
+    if (!data || !Array.isArray(data.models) || !data.models.length) return;
+    const selected = modelSel.value;
+    modelSel.innerHTML = '';
+    for (const m of data.models) {
+      if (!m || typeof m.id !== 'string') continue;
+      const opt = document.createElement('option');
+      opt.value = m.id;
+      opt.textContent = typeof m.label === 'string' ? m.label : m.id;
+      modelSel.appendChild(opt);
+    }
+    if (!modelSel.options.length) return;
+    const wanted = [selected, data.default].find(v =>
+      [...modelSel.options].some(o => o.value === v));
+    if (wanted) modelSel.value = wanted;
+  } catch (e) { /* keep the hardcoded fallback options */ }
+}
+
 // ── INIT ───────────────────────────────────────────
 initTheme();
-createSession();
+if (loadSessions()) {
+  const s = sessions[currentId];
+  renderChatList();
+  clearMessages();
+  topTitle.textContent = s.title;
+  s.history.forEach(m => renderMessage(m.role, m.content, false, m.ts));
+  if (s.history.length) emptyEl.style.display = 'none';
+} else {
+  createSession();
+}
+loadModels();
 inputEl.focus();
 </script>
 </body>

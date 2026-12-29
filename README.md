@@ -68,5 +68,10 @@ https://console.groq.com
 ## Notes
 
 - This is a ChatGPT-like UI, not an official OpenAI frontend.
-- Chat history is stored in localStorage (per-session).
-- For production use, add authentication and a persistent database.
+- Chat history is stored in localStorage in your browser and restored on reload.
+- `GET /health` reports whether the server is up and a Groq key is configured.
+- `/chat` validates requests and applies a simple in-memory per-IP rate limit
+  (default 20 requests/minute; override with `CHAT_RATE_LIMIT_PER_MINUTE`, `0` disables).
+  It does not span multiple instances.
+- For public production use, add authentication and a persistent database:
+  without auth, anyone who can reach the deployment can spend your Groq quota.
